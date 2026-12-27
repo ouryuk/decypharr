@@ -524,9 +524,11 @@ func (e *Entry) IsValid() bool {
 	return activePlacement.IsValid()
 }
 
-// DownloadPath returns the expected download/symlink path for this entry
+// DownloadPath returns the expected download/symlink path for this entry. The
+// folder is bounded because a release name can exceed what the disk accepts.
 func (e *Entry) DownloadPath() string {
-	return filepath.Join(e.SavePath, utils.RemoveExtension(e.Name))
+	folder := utils.BoundFileName(utils.RemoveExtension(e.Name), utils.MaxFileNameBytes)
+	return filepath.Join(e.SavePath, folder)
 }
 
 // SwitcherJob tracks the progress of a migration operation
