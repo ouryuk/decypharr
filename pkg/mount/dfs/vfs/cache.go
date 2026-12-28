@@ -529,13 +529,14 @@ func (c *Cache) newItem(key, entryName, filename string, fileSize int64) (*Cache
 	_logger := c.logger.With().Str("entry", entryName).Str("filename", filename).Logger()
 	log := logger.NewRateLimitedLogger(logger.WithLogger(_logger))
 
-	itemDir := filepath.Join(c.config.CacheDir, entryName)
+	diskEntry, diskFile := cacheDiskNames(entryName, filename)
+	itemDir := filepath.Join(c.config.CacheDir, diskEntry)
 	if err := os.MkdirAll(itemDir, 0o755); err != nil {
 		return nil, fmt.Errorf("failed to create item dir: %w", err)
 	}
 
-	cachePath := filepath.Join(itemDir, filename)
-	metaPath := filepath.Join(itemDir, filename+".json")
+	cachePath := filepath.Join(itemDir, diskFile)
+	metaPath := filepath.Join(itemDir, diskFile+cacheMetaSuffix)
 
 	// Load existing metadata before constructing the buffer so its range
 	// tracker is seeded with anything the prior session persisted.
@@ -1129,7 +1130,7 @@ func (item *CacheItem) flushMetadata(force bool) {
 	}
 	// Atomic write: write to temp file then rename to avoid corrupt reads
 	// from scanDiskCandidates racing with this write.
-	tmpPath := item.metaPath + ".tmp"
+	tmpPath := item.metaPath + cacheMetaTmpSuffix
 	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
 		item.cache.logger.Warn().Err(err).Str("key", item.key).Msg("failed to write cache metadata")
 		item.metaDirty.Store(true) // retry on the next tick
@@ -1337,8 +1338,25 @@ func (item *CacheItem) Close() error {
 	return item.closeErr
 }
 
+// Suffixes appended to a data file name: its metadata file, and the temporary
+// file that is renamed over it.
+const (
+	cacheMetaSuffix    = ".json"
+	cacheMetaTmpSuffix = ".tmp"
+)
+
+// cacheDiskNames maps mount names to names the cache filesystem can hold. The
+// mount allows longer names than ext4, and the metadata files need their suffixes.
+func cacheDiskNames(entryName, filename string) (string, string) {
+	return utils.BoundFileName(entryName, utils.MaxFileNameBytes),
+		utils.BoundFileName(filename, utils.MaxFileNameBytes-len(cacheMetaSuffix+cacheMetaTmpSuffix))
+}
+
+// buildCacheKey uses the on-disk names so that keys rebuilt by the cache scan
+// match the items in memory.
 func buildCacheKey(entryName, filename string) string {
-	return fmt.Sprintf("%s/%s", entryName, filename)
+	diskEntry, diskFile := cacheDiskNames(entryName, filename)
+	return diskEntry + "/" + diskFile
 }
 
 // decodeJSONFile stream-decodes a JSON file into v, avoiding the intermediate
