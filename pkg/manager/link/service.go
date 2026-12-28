@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
@@ -35,7 +34,7 @@ type EntrySaver func(entry *storage.Entry) error
 // Service handles download link fetching and validation.
 // It uses the account-level cache for storing links and only tracks validation state.
 type Service struct {
-	validated      *xsync.Map[string, error]
+	validated      *xsync.Map[string, struct{}] // links that passed validation
 	singleflight   singleflight.Group
 	clients        *xsync.Map[string, debrid.Client]
 	entryRefresher EntryRefresher
@@ -57,7 +56,7 @@ func New(
 	logger zerolog.Logger,
 ) *Service {
 	return &Service{
-		validated:      xsync.NewMap[string, error](),
+		validated:      xsync.NewMap[string, struct{}](),
 		clients:        clients,
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
@@ -94,7 +93,10 @@ func (s *Service) Refresh(ctx context.Context, entry *storage.Entry, bad types.D
 	}
 	key := entry.InfoHash + ":" + bad.Filename
 	v, err, _ := s.singleflight.Do(key, func() (any, error) {
-		return s.invalidateAndRefetch(ctx, entry, bad, 0)
+		if err := s.invalidate(bad); err != nil {
+			return emptyDownloadLink, err
+		}
+		return s.fetchLink(ctx, entry, bad.Filename, 0)
 	})
 	if err != nil {
 		return emptyDownloadLink, err
@@ -114,69 +116,88 @@ func (s *Service) getClient(provider string) (debrid.Client, error) {
 // attempt tracks how many re-insertion cycles we've already paid for during
 // this GetLink call so we can bail out instead of looping forever when the
 // underlying file never resolves (see fetchLink/handleBadLink).
+//
+// A rejected link is replaced once per account. The account cache can hold a CDN URL for
+// longer than the provider honors it, so a rejection says nothing about the
+// file until a newly issued link has been rejected too.
 func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, filename string, attempt int) (types.DownloadLink, error) {
-	if err := ctx.Err(); err != nil {
-		return emptyDownloadLink, err
-	}
-	link, err := s.fetchLink(ctx, entry, filename, attempt)
-	if err != nil {
-		return s.handleBadLink(ctx, err, entry, link, attempt)
-	}
-
-	// Is link already validated
-	// Check if we've already validated this link
-	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
-		if validationErr == nil {
-			return link, nil // Already validated successfully
+	replaced := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return emptyDownloadLink, err
 		}
-		// Previous validation failed - check if we should retry
-		if linkErr := GetLinkError(validationErr); linkErr != nil {
-			if linkErr.ShouldRefetch() {
-				// Invalidate and refetch
-				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+		link, err := s.fetchLink(ctx, entry, filename, attempt)
+		if err != nil {
+			return s.handleBadLink(ctx, err, entry, link, attempt)
+		}
+		if _, ok := s.validated.Load(link.DownloadLink); ok {
+			return link, nil
+		}
+
+		linkErr := s.validateLink(ctx, &link)
+		if linkErr == nil {
+			s.markValidated(link)
+			return link, nil
+		}
+		// A cancelled caller says nothing about the link.
+		if err := ctx.Err(); err != nil {
+			return emptyDownloadLink, err
+		}
+
+		switch {
+		case linkErr.ShouldDisableAccount():
+			if err := s.disableLinkAccount(link, linkErr); err != nil {
+				s.logger.Error().
+					Err(err).
+					Str("debrid", link.Debrid).
+					Str("token", utils.Mask(link.Token)).
+					Str("reason", linkErr.Code).
+					Msg("Failed to disable account after link error")
+				return emptyDownloadLink, linkErr
 			}
-		}
-		return emptyDownloadLink, validationErr
-	}
-
-	// Validate the link
-	validationErr := s.validateLink(ctx, &link)
-
-	if validationErr != nil {
-		// Handle link error categories
-		if linkErr := GetLinkError(validationErr); linkErr != nil {
-			if linkErr.ShouldDisableAccount() {
-				if err := s.disableLinkAccount(link, linkErr); err != nil {
-					s.logger.Error().
-						Err(err).
-						Str("debrid", link.Debrid).
-						Str("token", utils.Mask(link.Token)).
-						Str("reason", linkErr.Code).
-						Msg("Failed to disable account after link error")
-				} else {
-					// This will use the next available account and fetch a new link, so we need to refetch and revalidate.
-					// Account swap doesn't consume a re-insertion attempt.
-					return s.fetchAndValidate(ctx, entry, filename, attempt)
-				}
-			} else if linkErr.ShouldRefetch() || linkErr.ShouldRetry() {
-				// Invalidate and refetch
-				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+			// The next round uses the next available account. The swap
+			// doesn't consume a re-insertion attempt, and that account's own
+			// cached link may be stale too.
+			replaced = false
+		case linkErr.ShouldBackoff():
+			// The link is fine; the stream honors Retry-After.
+			return link, nil
+		case (linkErr.ShouldRefetch() || linkErr.ShouldRetry()) && !replaced:
+			replaced = true
+			s.logger.Info().
+				Str("debrid", link.Debrid).
+				Str("infohash", entry.InfoHash).
+				Str("filename", filename).
+				Str("reason", linkErr.Code).
+				Msg("Download link rejected, requesting a new one")
+			if err := s.invalidate(link); err != nil {
+				return emptyDownloadLink, err
 			}
+		case linkErr.ShouldRetry():
+			// HEAD was inconclusive twice; let the stream's own retries decide.
+			return link, nil
+		default:
+			s.logger.Warn().
+				Str("debrid", link.Debrid).
+				Str("infohash", entry.InfoHash).
+				Str("filename", filename).
+				Str("reason", linkErr.Code).
+				Msg("Download link rejected, file is unreadable for now")
+			// Permanent for this read, so callers stop hammering the provider.
+			// The verdict isn't remembered: a later read asks again.
+			return emptyDownloadLink, NewPermanentError(linkErr.Err, linkErr.Code)
 		}
 	}
+}
 
-	// Store validation result
-	// Keys are full download URLs and links rotate on refresh/expiry, so cap
-	// the map; resetting merely costs a re-validation per link.
+// markValidated remembers that a link works. Keys are full download URLs and
+// links rotate on refresh/expiry, so cap the map; resetting merely costs a
+// re-validation per link.
+func (s *Service) markValidated(link types.DownloadLink) {
 	if s.validated.Size() > maxValidatedEntries {
 		s.validated.Clear()
 	}
-	s.validated.Store(link.DownloadLink, validationErr)
-
-	if validationErr == nil {
-		return link, nil
-	}
-	return emptyDownloadLink, validationErr
+	s.validated.Store(link.DownloadLink, struct{}{})
 }
 
 func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.Entry, dl types.DownloadLink, attempt int) (types.DownloadLink, error) {
@@ -369,7 +390,7 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 }
 
 // validateLink validates a download link by making a HEAD request
-func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) error {
+func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) *Error {
 	if link == nil {
 		return NewPermanentError(ErrEmptyLink, "empty_link")
 	}
@@ -398,12 +419,7 @@ func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) er
 		return nil
 	}
 
-	errorCode := resp.Header.Get("X-Error")
-	if errorCode == "" {
-		errorCode = strconv.Itoa(resp.StatusCode)
-	}
-
-	return ErrorCodeToLinkError(errorCode)
+	return classifyRejection(resp.StatusCode, resp.Header)
 }
 
 // disableLinkAccount handles errors that require disabling an account
@@ -436,24 +452,21 @@ func (s *Service) disableLinkAccount(link types.DownloadLink, linkErr *Error) er
 	return nil
 }
 
-// invalidateAndRefetch removes a link from both validation tracking and account cache
-func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
-	// Remove from validation tracking
+// invalidate removes a link from both validation tracking and account cache
+func (s *Service) invalidate(link types.DownloadLink) error {
 	s.validated.Delete(link.DownloadLink)
 
-	// Remove from account cache
 	if link.Debrid == "" {
-		return emptyDownloadLink, fmt.Errorf("invalid link")
+		return fmt.Errorf("invalid link")
 	}
 
 	client, err := s.getClient(link.Debrid)
 	if err != nil {
-		return emptyDownloadLink, err
+		return err
 	}
 
 	_ = client.DeleteLink(link) // This might fail, doesnt matter
-
-	return s.fetchLink(ctx, entry, link.Filename, attempt)
+	return nil
 }
 
 // Clear removes all validation tracking entries

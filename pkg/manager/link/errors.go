@@ -100,6 +100,7 @@ var (
 	ErrPlacementNotFound   = errors.New("placement not found for entry")
 	ErrFileMissing         = errors.New("file missing in entry")
 	ErrEmptyLink           = errors.New("download link is empty")
+	ErrUnknownCode         = errors.New("unknown error code")
 )
 
 // HTTP error sentinels
@@ -168,8 +169,20 @@ func ErrorCodeToLinkError(code string) *Error {
 	case "503", "read_pxy_timeout":
 		return NewRetryableError(Err503, code)
 	default:
-		return NewPermanentError(fmt.Errorf("unknown error code: %s", code), code)
+		return NewPermanentError(fmt.Errorf("%w: %s", ErrUnknownCode, code), code)
 	}
+}
+
+// classifyRejection classifies a non-200 answer to a link probe. A provider
+// code in X-Error is authoritative; the bare HTTP status comes from the CDN and
+// means the same here as it does while streaming.
+func classifyRejection(status int, header http.Header) *Error {
+	if code := header.Get("X-Error"); code != "" {
+		if err := ErrorCodeToLinkError(code); !errors.Is(err, ErrUnknownCode) {
+			return err
+		}
+	}
+	return ClassifyStreamStatus(status, header)
 }
 
 // ShouldBackoff returns true if the caller should wait (RetryAfter, or its own
