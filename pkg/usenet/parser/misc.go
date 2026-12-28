@@ -1,10 +1,12 @@
 package parser
 
 import (
+	"cmp"
 	"fmt"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -69,6 +71,31 @@ func getZIPVolumeOrder(filename string) int {
 		}
 	}
 	return int(^uint(0)>>1) - 1
+}
+
+// sortVolumes puts a group's files in volume order, so the last file is the
+// final, usually shorter, volume. The header probe and the archive parsers must
+// share this order: the probe records the size of the last file, and a different
+// order would give that size to the wrong volume.
+//
+// Names decide where they can, because some posters put random file numbers in
+// the subjects. Obfuscated RAR names and equal names carry no order, so those
+// use the number.
+func sortVolumes(group *FileGroup) {
+	slices.SortFunc(group.Files, func(a, b manifest.File) int {
+		byName := cmp.Compare(a.Filename, b.Filename)
+		byNumber := cmp.Compare(a.Number, b.Number)
+		switch group.Type {
+		case storage.NZBFileTypeRar:
+			return cmp.Or(cmp.Compare(getRARVolumeOrder(a.Filename), getRARVolumeOrder(b.Filename)), byNumber, byName)
+		case storage.NZBFileTypeZip:
+			return cmp.Or(cmp.Compare(getZIPVolumeOrder(a.Filename), getZIPVolumeOrder(b.Filename)), byName, byNumber)
+		case storage.NZBFileTypeSevenZip:
+			return cmp.Or(byName, byNumber)
+		default:
+			return cmp.Or(byNumber, byName)
+		}
+	})
 }
 
 func wrapNZBFile(f *storage.NZBFile) ([]*storage.NZBFile, error) {
