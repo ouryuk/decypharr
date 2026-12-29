@@ -134,3 +134,71 @@ func FuzzReadRecoversOnceProviderIssuesWorkingLinks(f *testing.F) {
 		}
 	})
 }
+
+// FuzzRefreshNeverPanicsAndStaysRecoverable: an entry whose file has no link
+// yet is refreshed on read. Whatever the refresher answers,
+//   - GetLink returns either an error or a usable link, and never panics;
+//   - a failed read leaves the entry as it was, and unless the refresh found
+//     the file gone, the error isn't permanent;
+//   - once the refresher returns a complete entry, the read succeeds.
+func FuzzRefreshNeverPanicsAndStaysRecoverable(f *testing.F) {
+	f.Add([]byte{0}) // no entry and no error: still incomplete at the provider
+	f.Add([]byte{1, 2, 3, 4, 5, 6})
+	f.Fuzz(func(t *testing.T, refreshes []byte) {
+		newEntry := func(link string) *storage.Entry {
+			return &storage.Entry{
+				InfoHash:       "hash",
+				ActiveProvider: "torbox",
+				Files:          map[string]*storage.File{"a.mkv": {Name: "a.mkv"}},
+				Providers: map[string]*storage.ProviderEntry{"torbox": {
+					ID: "1", Files: map[string]*storage.ProviderFile{"a.mkv": {Link: link}},
+				}},
+			}
+		}
+		var kind byte
+		refresher := func(string) (*storage.Entry, error) {
+			e := newEntry("torbox://1/1")
+			switch kind {
+			case 0:
+				return nil, nil
+			case 1:
+				return nil, fmt.Errorf("provider unavailable")
+			case 2:
+				e.Files = nil
+			case 3:
+				e.Providers = nil
+			case 4:
+				e.Providers["torbox"].Files = nil
+			case 5:
+				e.Providers["torbox"].Files["a.mkv"].Link = ""
+			}
+			return e, nil
+		}
+
+		p := &linkProvider{status: map[string]answer{}, next: good}
+		clients := xsync.NewMap[string, debrid.Client]()
+		clients.Store("torbox", p)
+		s := New(clients, refresher, nil, nil, &http.Client{Transport: p}, 0, zerolog.Nop())
+		entry := newEntry("")
+		for _, b := range append(refreshes, 6) { // 6: complete
+			kind = b % 7
+			unread := entry.Providers["torbox"].Files["a.mkv"].Link == ""
+			dl, err := s.GetLink(context.Background(), entry, "a.mkv")
+			if (err == nil) == dl.Empty() {
+				t.Fatalf("refresh %d: link %q with error %v", kind, dl.DownloadLink, err)
+			}
+			if err == nil {
+				continue
+			}
+			if !unread || kind == 6 {
+				t.Fatalf("refresh %d: readable file failed: %v", kind, err)
+			}
+			if entry.Providers["torbox"].Files["a.mkv"].Link != "" {
+				t.Fatalf("refresh %d: failed read changed the entry", kind)
+			}
+			if lerr := GetLinkError(err); lerr == nil || (kind < 2 && lerr.IsPermanent()) {
+				t.Fatalf("refresh %d: temporary failure reported as permanent: %v", kind, err)
+			}
+		}
+	})
+}
