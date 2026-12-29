@@ -324,6 +324,12 @@ func (s *Service) fetchLink(ctx context.Context, entry *storage.Entry, filename 
 	return downloadLink, nil
 }
 
+// errEntryNotReady: the provider has no links for the entry yet, which is
+// normal just after it was added. Not permanent: a later read may succeed.
+func errEntryNotReady(infohash string) *Error {
+	return NewRefetchableError(fmt.Errorf("entry %s is not ready at the provider", infohash), "entry_not_ready")
+}
+
 // getPlacementFile retrieves the placement file with refresh fallback
 func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*storage.ProviderFile, error) {
 	_, ok := entry.Files[filename]
@@ -357,6 +363,9 @@ func (s *Service) getPlacementFile(entry *storage.Entry, filename string) (*stor
 				fmt.Errorf("failed to refresh entry: %w", err),
 				"refresh_failed",
 			)
+		}
+		if refreshed == nil {
+			return nil, errEntryNotReady(entry.InfoHash)
 		}
 
 		file := refreshed.Files[filename]

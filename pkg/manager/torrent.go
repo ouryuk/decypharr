@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -406,7 +407,8 @@ func (m *Manager) processSyncTorrent(t *types.Torrent) (*storage.Entry, error) {
 	return mt, nil
 }
 
-// refreshTorrent refreshes a single torrent from its active debrid
+// refreshTorrent refreshes a single torrent from its active debrid.
+// It returns an entry or an error, never neither.
 func (m *Manager) refreshTorrent(infohash string) (*storage.Entry, error) {
 	torrent, err := m.storage.Get(infohash)
 	if err != nil {
@@ -437,11 +439,12 @@ func (m *Manager) refreshTorrent(infohash string) (*storage.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if entry == nil {
+		return nil, fmt.Errorf("torrent %s is not complete at %s yet", infohash, torrent.ActiveProvider)
+	}
 	// Store updated entry in storage
-	if entry != nil {
-		if err := m.storage.AddOrUpdate(entry); err != nil {
-			return nil, err
-		}
+	if err := m.storage.AddOrUpdate(entry); err != nil {
+		return nil, err
 	}
 	return entry, nil
 }
